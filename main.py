@@ -1,87 +1,65 @@
-from astrbot.api.event import filter, AstrMessageEvent
-from astrbot.api.star import Context, Star, register
-from astrbot.api.all import *
-import os,json
+import asyncio
+import json
 import random
-import base64
+from pathlib import Path
+from io import BytesIO
 
-# 自定义的 Jinja2 模板，支持 CSS
-TMPL = '''
-<div style="font-size: 32px;">
-<h1 style="color: black; text-align: center">POSTCARD</h1>  <!-- 添加居中 -->
+from PIL import Image as PILImage
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import Image, Plain
+from astrbot.api.star import Context, Star, StarTools
 
-<ul>
-{% for item in items %}
-    <li>{{ item }}</li>
-{% endfor %}
-</ul>
 
-<img src="{{ footer_image }}"
-     style="display: block;
-            width: 100%;
-            margin-top: 20px;"
-     alt="插图">
-</div>
-'''
-
-@register("random-pictures", "whzc", "随机发一些图片", "1.1.0", "repo url")
-
-class Main(Star):
-    def __init__(self, context: Context):
-        super().__init__(context)
-
-    # 插件目录下的图片
+def pick_postcard(directory: Path):
+    if directory is None or not directory.is_dir():
+        return None
+    files = sorted(p for p in directory.iterdir()
+                   if p.is_file() and not p.is_symlink() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"})
+    if not files:
+        return None
+    info = {}
+    try:
+        data = json.loads((directory / "info.json").read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            info = data
+    except (OSError, ValueError):
+        pass
+    random.shuffle(files)
+    for path in files:
         try:
-            os.makedir("pictures")
-            logger.info("成功为随机图片创建文件夹")
-        except:
-            logger.info("本次未为随机图片创建文件夹")
-        global pictures_dir
-        pictures_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),"pictures") # 获取图片所在目录
-        # pictures_dir = os.path.dirname(os.path.abspath(__file__))+"\\pictures"  
-        files = os.listdir(pictures_dir)   # 读入文件夹
-        global num_png
-        num_png = len(files)-1       # 统计文件夹中的文件个数（减1是因为有info.json）
-        logger.info(f"将在{pictures_dir}中寻找{num_png}张图片")
-
-@event_message_type(EventMessageType.ALL)
-async def random_pictures(self, event: AstrMessageEvent):
-    message_str = event.message_str # 获取消息的纯文本内容
-    if message_str.startswith("/抽明信片"):
-
-        # 随机获取图片文件的路径
-        i = random.randint(1,num_png)
-        pictures_file = os.path.join(pictures_dir,f"{i}.jpg")
-        sender_id = event.get_sender_id()
-
-        try:
-            # 获取图片的解释说明
-            with open(os.path.join(pictures_dir,"info.json"),encoding='utf-8') as f:
-                info = json.load(f)[str(i)] # 读到的解释说明
-        except:
-            info = ''
-
-        # chain = [
-        #     Image.fromFileSystem(pictures_file), # 从本地文件目录发送图片
-        #     Plain(f"Agrato为你抽取到了{i}号图片："),
-        #     Plain(info)
-        # ]
-        # yield event.chain_result(chain)
+            with PILImage.open(path) as picture:
+                if picture.width * picture.height > 25_000_000:
+                    continue
+                picture.thumbnail((1600, 1600))
+                buf = BytesIO()
+                picture.convert("RGB").save(buf, "JPEG", quality=92)
+            return path.name, str(info.get(path.stem, info.get(path.name, "")))[:2000], buf.getvalue()
+        except (OSError, ValueError, PILImage.DecompressionBombError):
+            continue
+    return None
 
 
-        # 将图片转为base64编码
-        with open(pictures_file, "rb") as f:
-            b64_img = "data:image/jpeg;base64," + base64.b64encode(f.read()).decode()
+class RandomPictures(Star):
+    def __init__(self, context: Context, config: dict | None = None):
+        super().__init__(context, config)
+        self.directory = None
 
-        if info != '':
-            introduction = f"Agrato 为你介绍 {i} / {num_png} 号明信片：\n"+f"{info}"
-        else:
-            introduction = f"这张明信片没有介绍词。（{i} / {num_png} 号）"
+    async def initialize(self):
+        self.directory = StarTools.get_data_dir("random_pictures") / "pictures"
+        await asyncio.to_thread(self.directory.mkdir, parents=True, exist_ok=True)
 
-        url = await self.html_render(TMPL,
-    {"items": [introduction],"footer_image": b64_img}) # 第二个参数是 Jinja2 的渲染数据
-        logger.info(pictures_file)
-        yield event.image_result(url)
-
+    @filter.command("抽明信片")
+    async def postcard(self, event: AstrMessageEvent):
         event.stop_event()
-
+        try:
+            result = await asyncio.to_thread(pick_postcard, self.directory)
+            if result is None:
+                result = await asyncio.to_thread(pick_postcard, Path(__file__).parent / "pictures")
+            if result is None:
+                yield event.plain_result("暂无可用明信片，请管理员添加图片。")
+                return
+            name, caption, picture = result
+            yield event.chain_result([Plain(caption or f"明信片：{name}"), Image.fromBytes(picture)])
+        except Exception as exc:
+            self.logger.error("RandomPictures: postcard failure (%s)", type(exc).__name__)
+            yield event.plain_result("明信片读取失败，请管理员检查日志。")
